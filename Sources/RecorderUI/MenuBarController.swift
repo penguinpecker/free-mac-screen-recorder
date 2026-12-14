@@ -25,6 +25,20 @@ public final class MenuBarController: NSObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] status in self?.update(for: status) }
             .store(in: &cancellables)
+
+        vm.$webcamEnabled
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.rebuildMenu() }
+            .store(in: &cancellables)
+
+        vm.$clickHighlightsEnabled
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.rebuildMenu() }
+            .store(in: &cancellables)
+    }
+
+    private func rebuildMenu() {
+        statusItem?.menu = buildMenu()
     }
 
     private func update(for status: RecordingViewModel.Status) {
@@ -56,19 +70,23 @@ public final class MenuBarController: NSObject {
 
         menu.addItem(.separator())
 
+        let webcamOn = vm?.webcamEnabled ?? false
         let webcam = NSMenuItem(
-            title: (vm?.webcamEnabled ?? false) ? "Hide Webcam Overlay" : "Show Webcam Overlay",
+            title: webcamOn ? "Disable Circular Webcam Face" : "Show Circular Webcam Face",
             action: #selector(toggleWebcam),
             keyEquivalent: ""
         )
+        webcam.state = webcamOn ? .on : .off
         webcam.target = self
         menu.addItem(webcam)
 
+        let clicksOn = vm?.clickHighlightsEnabled ?? false
         let clicks = NSMenuItem(
-            title: (vm?.clickHighlightsEnabled ?? false) ? "Hide Click Highlights" : "Show Click Highlights",
+            title: clicksOn ? "Hide Click Highlights" : "Show Click Highlights",
             action: #selector(toggleClicks),
             keyEquivalent: ""
         )
+        clicks.state = clicksOn ? .on : .off
         clicks.target = self
         menu.addItem(clicks)
 

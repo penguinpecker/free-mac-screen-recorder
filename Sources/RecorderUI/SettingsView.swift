@@ -47,8 +47,16 @@ public struct SettingsView: View {
             }
 
             Section("About") {
-                LabeledContent("App", value: "Free Mac Screen Recorder")
-                LabeledContent("Project", value: "github.com/penguinpecker/free-mac-screen-recorder")
+                HStack(spacing: 12) {
+                    AppLogoView(size: 44)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Free Mac Screen Recorder").font(.headline)
+                        Text("github.com/penguinpecker/free-mac-screen-recorder")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 2)
                 Text("MIT licensed. Built on ScreenCaptureKit, AVFoundation, and VideoToolbox.")
                     .font(.caption)
                     .foregroundStyle(.secondary)

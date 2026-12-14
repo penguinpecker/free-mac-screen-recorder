@@ -1,3 +1,4 @@
+@preconcurrency import AVFoundation
 import AppKit
 import CaptureCore
 import Combine
@@ -37,11 +38,17 @@ public final class RecordingViewModel: ObservableObject {
     @Published public private(set) var apps:     [AppInfo]     = []
 
     // ── User selection ─────────────────────────────────────────────────────
-    @Published public var sourceKind: SourceKind = .display
-    @Published public var selectedDisplayID: CGDirectDisplayID?
+    @Published public var sourceKind: SourceKind = .display {
+        didSet { syncWebcamTargetDisplay() }
+    }
+    @Published public var selectedDisplayID: CGDirectDisplayID? {
+        didSet { syncWebcamTargetDisplay() }
+    }
     @Published public var selectedWindowID: CGWindowID?
     @Published public var selectedAppPID: pid_t?
-    @Published public var selectedRegion: RegionSelection?
+    @Published public var selectedRegion: RegionSelection? {
+        didSet { syncWebcamTargetDisplay() }
+    }
     @Published public var selectedMicID: String?
     @Published public var captureSystemAudio: Bool = true
     @Published public var captureMicrophone: Bool = false
@@ -66,18 +73,47 @@ public final class RecordingViewModel: ObservableObject {
     public let hotkeys: GlobalHotkeyController
     private let session: CaptureSession
     private var settingsCancellable: AnyCancellable?
+    private var webcamCancellable: AnyCancellable?
 
+    // ── Circular Webcam state ──────────────────────────────────────────────
     @Published public var webcamEnabled: Bool = false
-    @Published public var selectedWebcamDeviceID: String?
+    @Published public private(set) var isWebcamVisible: Bool = false
+    @Published public var webcamOnlyWhileRecording: Bool = false {
+        didSet {
+            guard webcamOnlyWhileRecording != oldValue else { return }
+            settings.webcamOnlyWhileRecording = webcamOnlyWhileRecording
+        }
+    }
+    @Published public var selectedWebcamDeviceID: String? {
+        didSet {
+            settings.preferredWebcamDeviceID = selectedWebcamDeviceID
+        }
+    }
     @Published public var webcamCorner: WebcamCorner = .bottomRight {
-        didSet { webcam.corner = webcamCorner }
+        didSet {
+            webcam.corner = webcamCorner
+            settings.webcamCorner = webcamCorner
+        }
     }
     @Published public var webcamSize: WebcamSize = .medium {
-        didSet { webcam.size = webcamSize }
+        didSet {
+            webcam.size = webcamSize
+            settings.webcamSize = webcamSize
+        }
     }
     @Published public var webcamMirrored: Bool = true {
-        didSet { webcam.mirrored = webcamMirrored }
+        didSet {
+            webcam.mirrored = webcamMirrored
+            settings.webcamMirrored = webcamMirrored
+        }
     }
+    @Published public var webcamBorderStyle: WebcamBorderStyle = .recordingRed {
+        didSet {
+            webcam.borderStyle = webcamBorderStyle
+            settings.webcamBorderStyle = webcamBorderStyle
+        }
+    }
+
     @Published public var clickHighlightsEnabled: Bool = false
     @Published public var keystrokesEnabled: Bool = false
     private let log = Logger(subsystem: "com.freemacscreenrecorder.app", category: "ViewModel")
@@ -107,6 +143,26 @@ public final class RecordingViewModel: ObservableObject {
         self.showsCursor = settings.defaultShowsCursor
         self.captureSystemAudio = settings.defaultCaptureSystemAudio
 
+        // Restore saved circular webcam preferences.
+        self.webcamOnlyWhileRecording = settings.webcamOnlyWhileRecording
+        self.webcamCorner = settings.webcamCorner
+        self.webcamSize = settings.webcamSize
+        self.webcamMirrored = settings.webcamMirrored
+        self.webcamBorderStyle = settings.webcamBorderStyle
+        self.selectedWebcamDeviceID = settings.preferredWebcamDeviceID ?? devices.cameras.first?.id
+
+        self.webcam.corner = settings.webcamCorner
+        self.webcam.size = settings.webcamSize
+        self.webcam.mirrored = settings.webcamMirrored
+        self.webcam.borderStyle = settings.webcamBorderStyle
+
+        // Forward webcam visibility changes so SwiftUI views re-render.
+        self.webcamCancellable = webcam.$isVisible
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] visible in
+                self?.isWebcamVisible = visible
+            }
+
         // Reload library if the user changes the output folder.
         self.settingsCancellable = settings.$outputFolder
             .dropFirst()
@@ -114,6 +170,18 @@ public final class RecordingViewModel: ObservableObject {
                 self?.outputFolder = url
                 self?.library.relocate(to: url)
             }
+    }
+
+    public var isRecordingOrPaused: Bool {
+        switch status {
+        case .recording, .paused: return true
+        default: return false
+        }
+    }
+
+    public var isCameraPermissionDenied: Bool {
+        let auth = AVCaptureDevice.authorizationStatus(for: .video)
+        return auth == .denied || auth == .restricted
     }
 
     /// Install global hotkeys after the app is ready. Called from App.
@@ -131,22 +199,137 @@ public final class RecordingViewModel: ObservableObject {
         )
     }
 
+    // MARK: - Circular Webcam Controls
+
     public func toggleWebcam() async {
-        if webcamEnabled {
+        await setWebcamEnabled(!webcamEnabled)
+    }
+
+    public func setWebcamEnabled(_ enabled: Bool) async {
+        if !enabled {
             webcam.hide()
             webcamEnabled = false
+            await refreshActiveCaptureOverlays()
             return
         }
-        guard let id = selectedWebcamDeviceID ?? devices.cameras.first?.id else {
-            status = .error("No camera available.")
+
+        guard await ensureCameraPermission() else { return }
+        devices.refresh()
+
+        guard let id = resolvedWebcamDeviceID() else {
+            status = .error("No camera detected. Connect a webcam and click Refresh.")
             return
         }
+        selectedWebcamDeviceID = id
+        syncWebcamTargetDisplay()
+
+        if webcamOnlyWhileRecording && !isRecordingOrPaused {
+            // Armed to appear automatically the moment recording begins.
+            webcamEnabled = true
+            return
+        }
+
         do {
             try webcam.show(deviceID: id)
-            selectedWebcamDeviceID = id
             webcamEnabled = true
+            if isRecordingOrPaused {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                await refreshActiveCaptureOverlays()
+            }
         } catch {
             status = .error("Couldn't start webcam: \(error.localizedDescription)")
+        }
+    }
+
+    public func setWebcamOnlyWhileRecording(_ onlyWhileRecording: Bool) async {
+        webcamOnlyWhileRecording = onlyWhileRecording
+        guard webcamEnabled else { return }
+
+        if onlyWhileRecording && !isRecordingOrPaused {
+            webcam.hide()
+        } else if !onlyWhileRecording && !webcam.isVisible {
+            guard await ensureCameraPermission(), let id = resolvedWebcamDeviceID() else { return }
+            selectedWebcamDeviceID = id
+            syncWebcamTargetDisplay()
+            do {
+                try webcam.show(deviceID: id)
+            } catch {
+                status = .error("Couldn't show webcam preview: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Allows checking/positioning the circular face bubble while idle even when
+    /// "Only show while recording" is enabled.
+    public func toggleWebcamPreview() async {
+        if webcam.isVisible {
+            webcam.hide()
+            return
+        }
+        guard await ensureCameraPermission() else { return }
+        devices.refresh()
+        guard let id = resolvedWebcamDeviceID() else {
+            status = .error("No camera detected.")
+            return
+        }
+        selectedWebcamDeviceID = id
+        syncWebcamTargetDisplay()
+        do {
+            try webcam.show(deviceID: id)
+        } catch {
+            status = .error("Couldn't start webcam preview: \(error.localizedDescription)")
+        }
+    }
+
+    public func selectWebcamDevice(_ deviceID: String?) {
+        selectedWebcamDeviceID = deviceID
+        guard let id = deviceID, webcam.isVisible else { return }
+        do {
+            try webcam.setDevice(id)
+        } catch {
+            status = .error("Couldn't switch camera: \(error.localizedDescription)")
+        }
+    }
+
+    private func resolvedWebcamDeviceID() -> String? {
+        if let id = selectedWebcamDeviceID, devices.cameras.contains(where: { $0.id == id }) {
+            return id
+        }
+        if let saved = settings.preferredWebcamDeviceID, devices.cameras.contains(where: { $0.id == saved }) {
+            return saved
+        }
+        return devices.cameras.first?.id
+    }
+
+    private func ensureCameraPermission() async -> Bool {
+        let auth = AVCaptureDevice.authorizationStatus(for: .video)
+        switch auth {
+        case .authorized:
+            permissions.refresh()
+            return true
+        case .notDetermined:
+            let granted = await AVCaptureDevice.requestAccess(for: .video)
+            permissions.refresh()
+            devices.refresh()
+            if !granted {
+                status = .error("Camera access denied. Grant Camera permission in System Settings → Privacy & Security → Camera.")
+            }
+            return granted
+        case .denied, .restricted:
+            permissions.refresh()
+            status = .error("Camera access is blocked. Enable Camera in System Settings → Privacy & Security → Camera.")
+            return false
+        @unknown default:
+            return false
+        }
+    }
+
+    private func syncWebcamTargetDisplay() {
+        switch sourceKind {
+        case .region:
+            webcam.targetDisplayID = selectedRegion?.displayID ?? selectedDisplayID
+        default:
+            webcam.targetDisplayID = selectedDisplayID
         }
     }
 
@@ -158,6 +341,12 @@ public final class RecordingViewModel: ObservableObject {
             clickHighlights.show()
             clickHighlightsEnabled = true
         }
+        if isRecordingOrPaused {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                await self?.refreshActiveCaptureOverlays()
+            }
+        }
     }
 
     public func toggleKeystrokes() {
@@ -168,6 +357,25 @@ public final class RecordingViewModel: ObservableObject {
             keystrokes.show()
             keystrokesEnabled = true
         }
+        if isRecordingOrPaused {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                await self?.refreshActiveCaptureOverlays()
+            }
+        }
+    }
+
+    private func activeOverlayWindowIDs() -> [CGWindowID] {
+        var exceptions: [CGWindowID] = []
+        if webcamEnabled, let id = webcam.windowID { exceptions.append(id) }
+        if clickHighlightsEnabled { exceptions.append(contentsOf: clickHighlights.windowIDs) }
+        if keystrokesEnabled, let id = keystrokes.windowID { exceptions.append(id) }
+        return exceptions
+    }
+
+    private func refreshActiveCaptureOverlays() async {
+        guard isRecordingOrPaused else { return }
+        await session.updateExceptingWindowIDs(activeOverlayWindowIDs())
     }
 
     // MARK: - Presets
@@ -208,12 +416,16 @@ public final class RecordingViewModel: ObservableObject {
         status = .loadingContent
         permissions.refresh()
         devices.refresh()
+        if selectedWebcamDeviceID == nil {
+            selectedWebcamDeviceID = resolvedWebcamDeviceID()
+        }
         do {
             let content = try await ShareableContentLoader.load(excludingBundleID: bundleID)
             self.displays = content.displays
             self.windows  = content.windows
             self.apps     = content.apps
             if selectedDisplayID == nil { selectedDisplayID = displays.first?.id }
+            syncWebcamTargetDisplay()
             status = .ready
         } catch {
             log.error("Could not load shareable content: \(error.localizedDescription, privacy: .public)")
@@ -257,6 +469,30 @@ public final class RecordingViewModel: ObservableObject {
             status = .error("Pick a source to record first.")
             return
         }
+
+        // If circular webcam is enabled (including "Only show while recording"
+        // mode), bring the circular bubble on-screen BEFORE building the
+        // ScreenCaptureKit filter so SCShareableContent sees its windowID.
+        var autoOpenedWebcam = false
+        if webcamEnabled && !webcam.isVisible {
+            guard await ensureCameraPermission() else { return }
+            devices.refresh()
+            if let camID = resolvedWebcamDeviceID() {
+                selectedWebcamDeviceID = camID
+                syncWebcamTargetDisplay()
+                do {
+                    try webcam.show(deviceID: camID)
+                    autoOpenedWebcam = true
+                    // Give WindowServer a moment to register the new overlay
+                    // window in SCShareableContent.current.
+                    try? await Task.sleep(nanoseconds: 180_000_000)
+                } catch {
+                    status = .error("Couldn't start webcam for recording: \(error.localizedDescription)")
+                    return
+                }
+            }
+        }
+
         let geometry = currentGeometry(for: source)
         let url = freshOutputURL()
 
@@ -272,12 +508,7 @@ public final class RecordingViewModel: ObservableObject {
         )
         settings.codec = codec
 
-        // Collect window IDs of our overlay windows so they appear in the
-        // recording (display/region modes only — see CaptureSession.buildFilter).
-        var exceptions: [CGWindowID] = []
-        if webcamEnabled, let id = webcam.windowID { exceptions.append(id) }
-        if clickHighlightsEnabled { exceptions.append(contentsOf: clickHighlights.windowIDs) }
-        if keystrokesEnabled, let id = keystrokes.windowID { exceptions.append(id) }
+        let exceptions = activeOverlayWindowIDs()
 
         do {
             try await session.start(
@@ -286,10 +517,15 @@ public final class RecordingViewModel: ObservableObject {
                 settings: settings,
                 exceptingWindowIDs: exceptions
             )
+            webcam.isRecordingActive = true
             status = .recording(startedAt: Date())
         } catch let captureError as CaptureSession.CaptureError {
+            if autoOpenedWebcam && webcamOnlyWhileRecording { webcam.hide() }
+            webcam.isRecordingActive = false
             status = .error(captureError.errorDescription ?? "Recording failed.")
         } catch {
+            if autoOpenedWebcam && webcamOnlyWhileRecording { webcam.hide() }
+            webcam.isRecordingActive = false
             // Surface the underlying NSError message — this is usually the most
             // informative thing (e.g. SCK's TCC error string).
             let ns = error as NSError
@@ -300,11 +536,18 @@ public final class RecordingViewModel: ObservableObject {
 
     public func stopRecording() async {
         status = .stopping
+        webcam.isRecordingActive = false
         do {
             let url = try await session.stop()
+            if webcamOnlyWhileRecording {
+                webcam.hide()
+            }
             status = .finished(url)
             await library.reload()
         } catch {
+            if webcamOnlyWhileRecording {
+                webcam.hide()
+            }
             status = .error(error.localizedDescription)
         }
     }

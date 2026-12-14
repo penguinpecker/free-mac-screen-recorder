@@ -33,6 +33,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Keep the app as a regular app *and* show a menu-bar item, so users
         // can quick-toggle from the bar without closing the main window.
+        if let icon = AppIconLoader.loadLogoImage() {
+            NSApp.applicationIconImage = icon
+        }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }

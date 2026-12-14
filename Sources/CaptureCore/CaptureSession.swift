@@ -38,6 +38,7 @@ public final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private let ourBundleID: String
     private var stream: SCStream?
+    private var activeSource: CaptureSource?
     private var encoder: VideoEncoder?
     private var micCapture: MicrophoneCapture?
     public let levels: AudioLevelMonitor
@@ -61,9 +62,18 @@ public final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         settings: RecordingSettings,
         exceptingWindowIDs: [CGWindowID] = []
     ) async throws {
-        guard case .idle = state else {
+        switch state {
+        case .idle, .finished, .failed:
+            break
+        case .starting, .recording, .paused, .stopping:
             throw CaptureError.streamFailed("CaptureSession is already running")
         }
+        // Defensive cleanup in case a previous failed run left anything around.
+        stream = nil
+        activeSource = nil
+        encoder = nil
+        micCapture?.stop()
+        micCapture = nil
         state = .starting
 
         let filter = try await Self.buildFilter(
@@ -106,6 +116,7 @@ public final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
             try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
         }
         self.stream = stream
+        self.activeSource = source
 
         do {
             try await stream.startCapture()
@@ -115,9 +126,30 @@ public final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
             state = .failed(error.localizedDescription)
             self.encoder = nil
             self.stream = nil
+            self.activeSource = nil
             self.micCapture?.stop()
             self.micCapture = nil
             throw CaptureError.streamFailed(error.localizedDescription)
+        }
+    }
+
+    /// Live-update the set of app overlay windows (e.g. circular webcam, click
+    /// highlights, keystrokes) included in an active recording.
+    public func updateExceptingWindowIDs(_ windowIDs: [CGWindowID]) async {
+        guard state == .recording || state == .paused,
+              let stream,
+              let source = activeSource
+        else { return }
+        do {
+            let filter = try await Self.buildFilter(
+                for: source,
+                excludingBundleID: ourBundleID,
+                exceptingWindowIDs: windowIDs
+            )
+            try await stream.updateContentFilter(filter)
+            log.info("Updated capture filter with \(windowIDs.count) overlay window(s)")
+        } catch {
+            log.error("Failed to update capture filter: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -153,7 +185,8 @@ public final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let url = try await encoder.finish()
         self.encoder = nil
         self.stream = nil
-        state = .finished
+        self.activeSource = nil
+        state = .idle
         return url
     }
 

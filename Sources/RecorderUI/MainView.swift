@@ -60,9 +60,7 @@ public struct MainView: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            Image(systemName: "record.circle")
-                .font(.system(size: 28, weight: .medium))
-                .foregroundStyle(isRecording ? .red : .secondary)
+            AppLogoView(size: 38, isRecording: isRecording)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Free Mac Screen Recorder").font(.title2.bold())
                 if case .recording(let started) = vm.status {
@@ -149,38 +147,113 @@ public struct MainView: View {
     }
 
     private var overlaysSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             sectionLabel("Overlays")
 
-            // Webcam PiP
-            HStack {
-                Toggle("Webcam picture-in-picture", isOn: Binding(
-                    get: { vm.webcamEnabled },
-                    set: { _ in Task { await vm.toggleWebcam() } }
-                ))
-                Spacer()
+            // Circular Webcam Face Bubble
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.system(size: 22))
+                        .foregroundStyle(vm.webcamEnabled ? Color.accentColor : Color.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Toggle("Show circular webcam face", isOn: Binding(
+                            get: { vm.webcamEnabled },
+                            set: { newValue in Task { await vm.setWebcamEnabled(newValue) } }
+                        ))
+                        .font(.body.weight(.medium))
+
+                        Text(webcamSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if vm.webcamEnabled && vm.webcamOnlyWhileRecording && !isActive {
+                        Button(vm.isWebcamVisible ? "Hide Preview" : "Preview") {
+                            Task { await vm.toggleWebcamPreview() }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                if vm.isCameraPermissionDenied {
+                    HStack(spacing: 8) {
+                        Image(systemName: "camera.fill")
+                            .foregroundStyle(.orange)
+                        Text("Camera permission is denied in macOS System Settings.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Open Camera Settings") {
+                            vm.permissions.openCameraSettings()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                if vm.webcamEnabled {
+                    Divider()
+
+                    Toggle("Only show while recording", isOn: Binding(
+                        get: { vm.webcamOnlyWhileRecording },
+                        set: { newValue in Task { await vm.setWebcamOnlyWhileRecording(newValue) } }
+                    ))
+
+                    Picker("Camera", selection: Binding(
+                        get: { vm.selectedWebcamDeviceID },
+                        set: { vm.selectWebcamDevice($0) }
+                    )) {
+                        if vm.devices.cameras.isEmpty {
+                            Text("No camera detected").tag(String?.none)
+                        } else {
+                            ForEach(vm.devices.cameras) { c in
+                                Text(c.localizedName).tag(String?.some(c.id))
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Picker("Corner", selection: $vm.webcamCorner) {
+                            ForEach(WebcamCorner.allCases) { c in
+                                Text(c.displayName).tag(c)
+                            }
+                        }
+                        Button("Snap") {
+                            vm.webcam.resetPositionToCorner()
+                        }
+                        .controlSize(.small)
+                        .help("Snap the circular webcam back to the selected corner")
+                    }
+
+                    Picker("Circle Size", selection: $vm.webcamSize) {
+                        ForEach(WebcamSize.allCases) { s in
+                            Text(s.displayName).tag(s)
+                        }
+                    }
+
+                    Picker("Ring Style", selection: $vm.webcamBorderStyle) {
+                        ForEach(WebcamBorderStyle.allCases) { style in
+                            Text(style.displayName).tag(style)
+                        }
+                    }
+
+                    Toggle("Mirror camera (flip horizontally)", isOn: $vm.webcamMirrored)
+
+                    if vm.sourceKind == .window {
+                        Label(
+                            "Single-window capture excludes overlays. Switch to Display, App, or Region to include your circular webcam.",
+                            systemImage: "info.circle"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    }
+                }
             }
-            if vm.webcamEnabled {
-                Picker("Camera", selection: $vm.selectedWebcamDeviceID) {
-                    ForEach(vm.devices.cameras) { c in
-                        Text(c.localizedName).tag(String?.some(c.id))
-                    }
-                }
-                .onChange(of: vm.selectedWebcamDeviceID) { newID in
-                    if let id = newID { try? vm.webcam.setDevice(id) }
-                }
-                Picker("Position", selection: $vm.webcamCorner) {
-                    ForEach(WebcamCorner.allCases) { c in
-                        Text(c.displayName).tag(c)
-                    }
-                }
-                Picker("Size", selection: $vm.webcamSize) {
-                    ForEach(WebcamSize.allCases) { s in
-                        Text(s.displayName).tag(s)
-                    }
-                }
-                Toggle("Mirror image (flip horizontally)", isOn: $vm.webcamMirrored)
-            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.secondary.opacity(0.08))
+            )
 
             // Click highlights
             Toggle("Highlight mouse clicks", isOn: Binding(
@@ -194,10 +267,20 @@ public struct MainView: View {
                 set: { _ in vm.toggleKeystrokes() }
             ))
 
-            Text("Overlays appear in display + region recordings. Keystrokes need Input Monitoring permission to capture keys typed in other apps.")
+            Text("Overlays appear in display, app, and region recordings. Drag the circular webcam bubble anywhere on screen.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private var webcamSubtitle: String {
+        if !vm.webcamEnabled {
+            return "Adds a draggable circular face bubble to your screen recording"
+        }
+        if vm.isWebcamVisible {
+            return "Circular face bubble is live — drag it anywhere on screen"
+        }
+        return "Armed — circular webcam will appear automatically when recording starts"
     }
 
     private var outputSection: some View {
